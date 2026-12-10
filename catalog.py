@@ -15,11 +15,26 @@ from zoneinfo import ZoneInfo
 
 from lxml import html
 
+import venue_sources
+
 NYC = ZoneInfo("America/New_York")
 DATA = Path(os.environ.get("MARQUEE_DATA", Path(__file__).parent / "data"))
+def venue(name, area, source, lat, lon):
+    return {"name": name, "area": area, "source": source, "location": (lat, lon)}
+
+
 VENUES = {
-    "ifc": {"name": "IFC Center", "area": "Greenwich Village", "source": "https://www.ifccenter.com/"},
-    "metrograph": {"name": "Metrograph", "area": "Lower East Side", "source": "https://metrograph.com/nyc/"},
+    "ifc": venue("IFC Center", "Greenwich Village", "https://www.ifccenter.com/", 40.731233, -74.001667),
+    "metrograph": venue("Metrograph", "Lower East Side", "https://metrograph.com/nyc/", 40.715114, -73.991174),
+    "bam": venue("BAM Rose Cinemas", "Fort Greene", "https://www.bam.org/film", 40.686333, -73.977690),
+    "lincoln": venue("Film at Lincoln Center", "Upper West Side", "https://www.filmlinc.org/now-playing/", 40.774260, -73.984260),
+    "moma": venue("MoMA Film", "Midtown", "https://www.moma.org/calendar/?happening_filter=Films&locale=en&location=both", 40.761194, -73.977013),
+    "nitehawk-williamsburg": venue("Nitehawk Williamsburg", "Williamsburg", "https://nitehawkcinema.com/williamsburg/", 40.715985, -73.962586),
+    "nitehawk-prospect": venue("Nitehawk Prospect Park", "Park Slope", "https://nitehawkcinema.com/prospectpark/", 40.661628, -73.979854),
+    "paris": venue("Paris Theater", "Midtown", "https://www.paristheaternyc.com/", 40.763750, -73.974320),
+    "quad": venue("Quad Cinema", "Greenwich Village", "https://quadcinema.com/", 40.735858, -73.996050),
+    "roxy": venue("Roxy Cinema", "Tribeca", "https://www.roxycinemanewyork.com/", 40.719390, -74.004787),
+    "film-noir": venue("Film Noir Cinema", "Greenpoint", "https://www.filmnoircinema.com/program", 40.727276, -73.951588),
 }
 
 
@@ -134,9 +149,22 @@ def screening(day, film, showtime, url, sold_out=False):
 PARSERS = {"ifc": parse_ifc, "metrograph": parse_metrograph}
 
 
+def load_page(url):
+    return html.fromstring(fetch(url))
+
+
+def load_json(url):
+    return json.loads(fetch(url))
+
+
 def refresh_venue(key, today):
     source = VENUES[key]["source"]
-    rows = PARSERS[key](html.fromstring(fetch(source)), today)
+    if key in PARSERS:
+        rows = PARSERS[key](load_page(source), today)
+    else:
+        load = load_json if key == "paris" else load_page
+        rows = venue_sources.PARSERS[key](load_page(source), today, source, load)
+    rows = [row for row in rows if row["time"]]
     if not rows:
         raise ValueError("no recognizable screenings in the next seven days")
     unique = {(r["date"], r["time"], r["program_url"], r["ticket"]): r for r in rows}
@@ -147,7 +175,7 @@ def refresh_venue(key, today):
 
 def refresh():
     today = datetime.now(NYC).date()
-    with job_lock("showtimes"), ThreadPoolExecutor(max_workers=len(VENUES)) as executor:
+    with job_lock("showtimes"), ThreadPoolExecutor(max_workers=5) as executor:
         jobs = {key: executor.submit(refresh_venue, key, today) for key in VENUES}
         succeeded = True
         for key, job in jobs.items():

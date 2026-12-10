@@ -3,6 +3,7 @@ import argparse
 from collections import defaultdict
 from datetime import datetime, timedelta
 from html import escape
+import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import re
@@ -10,6 +11,7 @@ from threading import Event, Thread
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from catalog import NYC, VENUES, read, refresh
+from geo import locate
 from metadata import credit_cache, enrich, normalize
 
 ROOT = Path(__file__).parent
@@ -93,11 +95,19 @@ def marquee(query, now):
                 continue
             if invalid_time or (lower and row["time"] < lower) or (upper and row["time"] > upper):
                 continue
-            film_ids = metadata["programs"].get(row["program_url"], {}).get("film_ids", [])
-            films = [metadata["films"][film_id] for film_id in film_ids]
+            program = metadata["programs"].get(row["program_url"], {})
+            films = [metadata["films"][film_id] for film_id in program.get("film_ids", [])]
+            venue_films = row.get("films") or ([program["venue_film"]] if program.get("venue_film") else [])
+            if len(venue_films) == 1 and len(films) == 1:
+                enriched, billed = films[0], venue_films[0]
+                cast = dict.fromkeys([*billed.get("cast", []), *enriched.get("cast", [])])
+                films = [{**enriched, **{key: value for key, value in billed.items() if value},
+                          "cast": list(cast)}]
+            elif venue_films:
+                films = venue_films
             searchable = normalize(" ".join(
                 [row["title"]] + [value for film in films
-                                  for value in [film["title"], str(film.get("year") or ""), *film["directors"], *film["cast"]]]
+                                  for value in [film["title"], str(film.get("year") or ""), *film.get("directors", []), *film.get("cast", [])]]
             ))
             if all(token in searchable for token in tokens):
                 grouped[row["date"]].append((row, films))
@@ -139,6 +149,13 @@ def marquee(query, now):
 <label><span>Until</span><input type="time" name="until" value="{upper}"></label>
 <button type="submit">Apply</button>
 </form>
+<form id="proximity" class="proximity" hidden>
+  <label for="near">Sort by distance</label>
+  <input id="near" name="near" type="search" placeholder="NYC address or ZIP code" maxlength="160" autocomplete="off" required>
+  <button type="submit">Find nearest</button>
+  <button type="reset" hidden>Clear</button>
+  <p id="proximity-status" role="status"></p>
+</form>
 </section>
 <section id="results" aria-label="Showtimes">
 <div class="results-head"><h2>{date_label}</h2><span id="result-count" role="status" aria-live="polite">{status}</span></div>
@@ -159,31 +176,52 @@ def panel(venue, grouped, days, period, updated, now):
         content.append('<ul class="films">')
         for (_, title), screenings in programs.items():
             films = screenings[0][1]
-            details = " · ".join(
-                " · ".join(part for part in (str(film.get("year") or ""), ", ".join(film["directors"])) if part)
-                for film in films
-            )
-            credit = f'<span class="credits">{escape(details)}</span>' if details else ""
-            title_html = f'<span class="film-name">{escape(title)}</span>{credit}'
+            title_html = film_title(title, films)
             times = "".join(showtime(row, days[day]) for row, _ in screenings)
             content.append(f'<li class="film"><div>{title_html}</div><div class="times">{times}</div></li>')
         content.append('</ul>')
     stamp = datetime.fromisoformat(updated)
     stale = ' · Update overdue' if now - stamp > timedelta(hours=8) else ''
     freshness = f'<span class="freshness">Updated {stamp:%b %d}, {stamp:%-I:%M %p}{stale}</span>'
+    lat, lon = venue["location"]
     return f"""
-<article class="theater">
-<header class="theater-head"><div><h3>{escape(venue["name"])}</h3><span>{escape(venue["area"])}</span></div>{freshness}</header>
+<article class="theater" data-lat="{lat}" data-lon="{lon}">
+<header class="theater-head"><div><h3>{escape(venue["name"])}</h3><span>{escape(venue["area"])}<span class="distance"></span></span></div>{freshness}</header>
 {''.join(content)}
 </article>"""
+
+
+def film_title(title, films):
+    def description(film):
+        year = film.get("year")
+        director = ", ".join(film.get("directors", []))
+        return " · ".join(part for part in (str(year) if year else "", director) if part)
+
+    name = f'<span class="film-name">{escape(title)}</span>'
+    if len(films) == 1 and (credit := description(films[0])):
+        return f'{name} <span class="credits">({escape(credit)})</span>'
+    if len(films) > 1:
+        parts = [" · ".join(filter(None, (film["title"], description(film)))) for film in films]
+        return f'{name}<span class="credits program-credits">{escape("; ".join(parts))}</span>'
+    return name
 
 
 def showtime(row, day):
     time = clock(row["time"])
     if row["sold_out"]:
         return f'<span class="ticket sold">{time} <small>Sold out</small></span>'
-    label = escape(f'Buy tickets for {row["title"]}, {day:%B} {day.day} at {time}')
-    return f'<a class="ticket" href="{escape(row["ticket"])}" aria-label="{label}">{time}<span aria-hidden="true">↗</span></a>'
+    ticket = row["ticket"]
+    if ticket:
+        label = escape(f'Buy tickets for {row["title"]}, {day:%B} {day.day} at {time}')
+        return f'<a class="ticket" href="{escape(ticket)}" aria-label="{label}">{time}<span aria-hidden="true">↗</span></a>'
+    if checkout := row.get("checkout"):
+        label = escape(f'Find tickets for {row["title"]}, {day:%B} {day.day} at {time} in the theater schedule')
+        return f'<a class="ticket" href="{escape(checkout)}" aria-label="{label}">{time}<small>Ticket listings</small></a>'
+    if details := row.get("details"):
+        label = escape(f'Event details for {row["title"]}, {day:%B} {day.day} at {time}')
+        return f'<a class="ticket" href="{escape(details)}" aria-label="{label}">{time}<small>Event details</small></a>'
+    return f'<span class="ticket unticketed">{time}</span>'
+
 
 
 FILES = {
@@ -209,8 +247,30 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.respond(body.encode("utf-8"), "text/html; charset=utf-8", "no-cache")
 
-    def respond(self, body, media_type, cache_control):
-        self.send_response(200)
+    def do_POST(self):
+        if self.path != "/marquee/location":
+            self.send_error(404)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            if not 0 < length <= 2048:
+                raise ValueError
+            payload = json.loads(self.rfile.read(length))
+            address = payload["query"].strip()
+            if not 3 <= len(address) <= 160:
+                raise ValueError
+        except (ValueError, TypeError, KeyError, AttributeError):
+            self.send_error(400)
+            return
+        try:
+            match = locate(address)
+        except (OSError, ValueError, TypeError, KeyError, IndexError):
+            self.respond(b'{"error":"Location lookup is temporarily unavailable."}', "application/json", "no-store", 503)
+            return
+        self.respond(json.dumps(match).encode("utf-8"), "application/json", "no-store")
+
+    def respond(self, body, media_type, cache_control, status=200):
+        self.send_response(status)
         self.send_header("Content-Type", media_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache_control)

@@ -152,3 +152,20 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
   .times { justify-content: flex-start; }
   .ticket { min-height: 37px; }
 }
+
+.proximity:not([hidden]) { display: flex; flex-wrap: wrap; gap: 7px 9px; align-items: center; margin-top: 12px; }
+.proximity label { font-size: .76rem; font-weight: 650; }
+.proximity input, .proximity button { min-height: 36px; border: 1px solid #bac2b6; border-radius: 5px; padding: 6px 9px; background: var(--panel); color: var(--ink); font: inherit; font-size: .84rem; }
+.proximity input { width: min(230px, 100%); }
+.proximity button { font-weight: 650; cursor: pointer; }
+.proximity button:hover { background: #f7faef; }
+#proximity-status { width: 100%; margin: 0; color: var(--muted); font-size: .76rem; }
+#proximity-status:empty { display: none; }
+.film-name, .credits { display: inline; }
+.credits.program-credits { display: block; }
+.ticket.unticketed { background: #f1f1ef; border-color: #e2e2df; }
+.ticket small { font: 500 .7rem system-ui, sans-serif; }
+@media (max-width: 500px) {
+  .proximity label { width: 100%; }
+  .proximity input { min-width: 130px; flex: 1; }
+}

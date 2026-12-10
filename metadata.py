@@ -3,18 +3,19 @@ import json
 import re
 import sys
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from time import monotonic, sleep
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 
-from lxml import html
-
-from catalog import NYC, VENUES, fetch, job_lock, read, words, write
+from catalog import NYC, VENUES, fetch, job_lock, load_page, read, words, write
+from venue_sources import credit, names, one, structured, year_in
 
 API = "https://www.wikidata.org/w/api.php"
-PROGRAM_HOSTS = {"www.ifccenter.com", "metrograph.com"}
+CREDIT_HOSTS = {"www.ifccenter.com", "metrograph.com", "www.filmlinc.org",
+                "nitehawkcinema.com", "quadcinema.com", "www.filmnoircinema.com"}
 next_request = 0.0
 
 
@@ -52,21 +53,61 @@ def labels(ids):
     return names
 
 
-def year_hint(url):
-    parts = urlsplit(url or "")
-    if parts.scheme != "https" or parts.netloc not in PROGRAM_HOSTS:
+def venue_credit(title, url):
+    parts = urlsplit(url)
+    if parts.scheme != "https" or parts.netloc not in CREDIT_HOSTS:
         return None
-    page = html.fromstring(fetch(url))
-    if parts.netloc == "metrograph.com":
-        years = [match.group(1) for heading in page.iter("h5")
-                 if (match := re.match(r"((?:18|19|20)\d{2})\s*/", words(heading)))]
+    page = load_page(url)
+    host = parts.netloc
+    year = None
+    directors = []
+    cast = []
+    if host == "www.ifccenter.com":
+        facts = {words(label): (label.tail or "").strip() for label in page.xpath("//li/strong")}
+        year, directors, cast = year_in(facts.get("Year")), names(facts.get("Director")), names(facts.get("Cast"))
+    elif host == "metrograph.com":
+        headings = [words(heading) for heading in page.iter("h5")]
+        years = {match[1] for line in headings if (match := re.match(r"((?:18|19|20)\d{2})\s*/", line))}
+        year = next(iter(years)) if len(years) == 1 else None
+        directors = names(next((line.split(":", 1)[1] for line in headings if line.startswith("Director:")), ""))
+    elif host == "www.filmlinc.org":
+        facts = {words(label): words(label.getnext()) for label in
+                 page.xpath('//*[normalize-space(text())="DIRECTOR" or normalize-space(text())="YEAR" or normalize-space(text())="CAST"]')
+                 if label.getnext() is not None}
+        year, directors, cast = year_in(facts.get("YEAR")), names(facts.get("DIRECTOR")), names(facts.get("CAST"))
+    elif host in {"nitehawkcinema.com", "quadcinema.com"}:
+        movie = next((item for item in structured(page) if item.get("@type") == "Movie"), {})
+        year = year_in(movie.get("dateCreated") or movie.get("datePublished"))
+        credits = movie.get("director") or []
+        directors = [person["name"] for person in ([credits] if isinstance(credits, dict) else credits) if person.get("name")]
+        if host == "quadcinema.com":
+            for item in page.find_class("credit-item"):
+                label = one(item, "credit-label")
+                if label is not None and words(label).casefold() == "starring":
+                    cast = [words(person) for person in item.find_class("credit-name")]
+            specs = page.xpath('//*[contains(concat(" ", normalize-space(@class), " "), " film-title ")]/following-sibling::p[1]')
+            if specs:
+                year = year_in(words(specs[0])) or year
     else:
-        years = [match.group(1) for item in page.xpath('//li[strong[normalize-space()="Year"]]')
-                 if (match := re.fullmatch(r"Year\s+((?:18|19|20)\d{2})", words(item)))]
-    return int(years[0]) if len(set(years)) == 1 else None
+        first_paragraph = page.find(".//article//p")
+        if first_paragraph is not None:
+            lead = words(first_paragraph)
+            if len(lead) < 100:
+                year = year_in(lead)
+                director = re.search(r"\b(?:Dir\.|Directed by)\s+([^.;]+)", lead, re.I)
+                directors = names(director[1]) if director else []
+    return credit(title, year, directors, cast) if year or directors or cast else None
 
 
-def match_film(title, url):
+def safely_read_credit(url, title):
+    try:
+        return venue_credit(title, url)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        print(f"venue credits: {title}: {error}", file=sys.stderr, flush=True)
+        return None
+
+
+def match_film(title, hint=None):
     title = re.sub(r"\s*\[(?:35mm|70mm|4K DCP)\]$|\s*\(Open Captioning\)$", "", title, flags=re.I)
     matches = request(action="wbsearchentities", search=title, language="en", type="item", limit=15)["search"]
     candidates = [item for item in matches
@@ -74,9 +115,15 @@ def match_film(title, url):
                   and re.search(r"\bfilm\b", item.get("description", ""), re.I)]
     if not candidates:
         return None
-    year = year_hint(url)
+    year = (hint or {}).get("year")
     if year:
         candidates = [item for item in candidates if str(year) in item.get("description", "")]
+    directors = (hint or {}).get("directors", [])
+    if len(candidates) > 1 and directors:
+        matched = [item for item in candidates if any(normalize(director) in normalize(item["description"])
+                                                      for director in directors)]
+        if matched:
+            candidates = matched
     if len(candidates) != 1:
         return None
     film_id = candidates[0]["id"]
@@ -105,24 +152,45 @@ def enrich():
         programs_cache = cache["programs"]
         films_cache = cache["films"]
         now = datetime.now(NYC)
-        programs = {
-            row["program_url"]: row["title"]
-            for key in VENUES for row in read(key, {}).get("screenings", [])
-            if row["program_url"] and row["date"] >= now.date().isoformat()
+        programs = {}
+        for key in VENUES:
+            for row in read(key, {}).get("screenings", []):
+                if row["program_url"] and row["date"] >= now.date().isoformat():
+                    programs[row["program_url"]] = (row["title"], row.get("films", []))
+
+        pending_source = {
+            url: title for url, (title, billed) in programs.items()
+            if urlsplit(url).netloc in CREDIT_HOSTS and not billed
+            and now - datetime.fromisoformat(programs_cache.get(url, {}).get("venue_checked", "2000-01-01T00:00:00-05:00"))
+            > timedelta(days=2)
         }
-        pending = {
-            url: title for url, title in programs.items()
-            if not programs_cache.get(url, {}).get("film_ids")
-            and now - datetime.fromisoformat(programs_cache.get(url, {}).get("checked", "2000-01-01T00:00:00-05:00"))
-            > timedelta(days=7)
-        }
+        if pending_source:
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                jobs = {url: executor.submit(safely_read_credit, url, title) for url, title in pending_source.items()}
+                for url, job in jobs.items():
+                    entry = programs_cache.setdefault(url, {})
+                    entry["venue_checked"] = now.isoformat()
+                    if film := job.result():
+                        entry["venue_film"] = film
+                    write("credits", cache)
+            print(f"venue credits: {len(pending_source)} film pages checked", flush=True)
+
+        pending = {}
+        for url, (title, billed) in programs.items():
+            entry = programs_cache.get(url, {})
+            if len(billed) > 1 or entry.get("film_ids"):
+                continue
+            checked = datetime.fromisoformat(entry.get("checked", "2000-01-01T00:00:00-05:00"))
+            if now - checked > timedelta(days=7):
+                hint = billed[0] if billed else entry.get("venue_film")
+                pending[url] = (title, hint)
         blocked_until = read("metadata-retry", {}).get("after")
         if blocked_until and now < datetime.fromisoformat(blocked_until):
             return
         count = 0
-        for url, title in list(pending.items())[:18]:
+        for url, (title, hint) in list(pending.items())[:18]:
             try:
-                film = match_film(title, url)
+                film = match_film(title, hint)
             except HTTPError as error:
                 if error.code == 429:
                     retry_after = error.headers.get("Retry-After", "")
@@ -144,7 +212,7 @@ def enrich():
                 continue
             if film:
                 films_cache[film["id"]] = film
-            programs_cache[url] = {"checked": now.isoformat(), "film_ids": [film["id"]] if film else []}
+            programs_cache.setdefault(url, {}).update(checked=now.isoformat(), film_ids=[film["id"]] if film else [])
             write("credits", cache)
             count += bool(film)
         print(f"metadata: {count} new film matches; {len(pending)} programs considered for enrichment", flush=True)
